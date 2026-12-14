@@ -1,0 +1,234 @@
+---
+title: أدوات بيئات Convox المعزولة
+description: شغّل أوامر الصدفة ونفّذ Python وأدِر الملفات داخل بيئات [Convox](https://convox.com/) المعزولة على Convox rack الخاصة بك.
+icon: box
+mode: "wide"
+---
+
+# أدوات بيئات Convox المعزولة
+
+## الوصف
+
+تمنح أدوات Convox وكلاءَ CrewAI بيئات حوسبة معزولة تعمل على [Convox](https://convox.com/). تعمل البيئات المعزولة على Convox rack في حسابك السحابي: حاويات عادية افتراضيًا، أو gVisor عندما يحدّد الـ rack فئة تشغيل (runtime class). تتوفر ثلاث أدوات لتمنح الوكيل القدرات التي يحتاجها بالضبط:
+
+- **`ConvoxExecTool`** — تشغيل أي أمر صدفة داخل بيئة معزولة.
+- **`ConvoxPythonTool`** — تنفيذ كتلة من شيفرة Python داخل بيئة معزولة.
+- **`ConvoxFileTool`** — قراءة الملفات وكتابتها والإلحاق بها وسردها وحذفها وفحصها داخل بيئة معزولة؛ وتدعم أيضًا `move` و`find` (البحث في المحتوى) و`search` (مطابقة أسماء الملفات بنمط glob) و`chmod` (الصلاحيات) و`replace` (البحث والاستبدال الجماعي) و`exists`.
+
+تشترك الأدوات الثلاث في إعدادات دورة حياة البيئة المعزولة نفسها، لذا يمكنك الجمع بينها مع الاحتفاظ بالحالة في بيئة معزولة دائمة واحدة.
+
+## التثبيت
+
+```shell
+uv add "crewai-tools[convox]"
+# or
+pip install "crewai-tools[convox]"
+```
+
+أنشئ deploy key بصلاحية **Sandbox access** في Convox Console (Organization ← Deploy Keys) ثم عيّنه:
+
+```shell
+export CONVOX_DEPLOY_KEY="your-deploy-key"
+```
+
+يُؤخذ أيضًا بالمتغيرين `CONVOX_API_URL` و`CONVOX_TARGET` (الـ Convox rack الذي تعمل عليه البيئات المعزولة) إذا كانا معيّنين.
+
+## دورة حياة البيئة المعزولة
+
+ترث الأدوات الثلاث إعدادات دورة الحياة من `ConvoxBaseTool`:
+
+| الوضع | طريقة التفعيل | إنشاء البيئة المعزولة | حذف البيئة المعزولة |
+|------|--------------|-----------------|-----------------|
+| **مؤقت** (افتراضي) | `persistent=False` (افتراضي) | عند كل استدعاء لـ `_run` | في نهاية الاستدعاء نفسه |
+| **دائم** | `persistent=True` | عند أول استخدام | عند انتهاء العملية (عبر `atexit`)، أو يدويًا عبر `tool.close()` |
+| **ارتباط** | `sandbox_id="<id>"` | لا تُنشأ — ترتبط ببيئة معزولة موجودة | لا تُحذف — لا تحذف الأداة بيئة معزولة لم تُنشئها |
+
+الوضع المؤقت هو الخيار الآمن الافتراضي: لا يبقى شيء إذا نسي الوكيل التنظيف. استخدم الوضع الدائم عندما تريد أن تبقى حالة نظام الملفات أو الحزم المثبّتة عبر عدة استدعاءات للأدوات — وهذا هو المعتاد عند الجمع بين `ConvoxFileTool` و`ConvoxExecTool`.
+
+## أمثلة
+
+### تنفيذ Python لمرة واحدة (مؤقت)
+
+```python Code
+from crewai_tools import ConvoxPythonTool
+
+tool = ConvoxPythonTool()
+result = tool.run(code="print(sum(range(10)))")
+print(result)
+# {"exit_code": 0, "result": "45\n", "timed_out": False, "truncated": False, "artifacts": {"stdout": "45\n", "charts": []}}
+```
+
+### جلسة صدفة متعددة الخطوات (دائمة)
+
+```python Code
+from crewai_tools import ConvoxExecTool, ConvoxFileTool
+
+# Create the persistent sandbox via the first tool, then attach the second
+# tool to it so both share state (installed packages, files, env vars).
+exec_tool = ConvoxExecTool(persistent=True)
+exec_tool.run(command="pip install httpx -q", timeout=120)
+file_tool = ConvoxFileTool(sandbox_id=exec_tool.active_sandbox_id)
+
+file_tool.run(
+    action="write",
+    path="/home/convox/workspace/script.py",
+    content="import httpx; print(f'httpx loaded, version {httpx.__version__}')",
+)
+exec_tool.run(command="python /home/convox/workspace/script.py")
+```
+
+<Note>
+افتراضيًا، تُنشئ كل أداة بـ `persistent=True` بيئتها المعزولة **الخاصة** عند أول استخدام. يشارك النمط أعلاه بيئة معزولة واحدة بين عدة أدوات بقراءة `active_sandbox_id` للأداة الأولى بعد استدعاء `.run()` وتمريره إلى الأدوات الأخرى عبر `sandbox_id=...`. ومع `persistent=False` (الافتراضي)، يحصل كل استدعاء لـ `.run()` على بيئة معزولة جديدة تُحذف في نهاية ذلك الاستدعاء.
+</Note>
+
+### الارتباط ببيئة معزولة موجودة
+
+```python Code
+from crewai_tools import ConvoxExecTool
+
+tool = ConvoxExecTool(sandbox_id="my-long-lived-sandbox")
+result = tool.run(command="ls /home/convox/workspace")
+```
+
+### معاملات مخصّصة للبيئة المعزولة
+
+مرّر وسائط `CreateSandboxFromSnapshotParams` الخاصة بـ Convox عبر `create_params`:
+
+```python Code
+from crewai_tools import ConvoxExecTool
+
+tool = ConvoxExecTool(
+    persistent=True,
+    create_params={
+        "language": "python",
+        "env_vars": {"MY_FLAG": "1"},
+        "labels": {"owner": "crewai-agent"},
+    },
+)
+```
+
+### البحث في الملفات ونقلها وتعديلها
+
+```python Code
+from crewai_tools import ConvoxFileTool
+
+file_tool = ConvoxFileTool(persistent=True)
+
+# Find every TODO in the source tree (grep file contents recursively)
+file_tool.run(action="find", path="/home/convox/workspace/src", pattern="TODO:")
+
+# Find all Python files (glob match on filenames)
+file_tool.run(action="search", path="/home/convox/workspace", pattern="*.py")
+
+# Make a script executable
+file_tool.run(action="chmod", path="/home/convox/workspace/run.sh", mode="755")
+
+# Rename or move a file
+file_tool.run(
+    action="move",
+    path="/home/convox/workspace/draft.md",
+    destination="/home/convox/workspace/final.md",
+)
+
+# Bulk find-and-replace across multiple files
+file_tool.run(
+    action="replace",
+    paths=["/home/convox/workspace/src/a.py", "/home/convox/workspace/src/b.py"],
+    pattern="old_function",
+    replacement="new_function",
+)
+
+# Quick existence check before a destructive op
+file_tool.run(action="exists", path="/home/convox/workspace/cache.db")
+```
+
+### التكامل مع الوكلاء
+
+```python Code
+from crewai import Agent, Task, Crew
+from crewai_tools import ConvoxExecTool, ConvoxPythonTool, ConvoxFileTool
+
+exec_tool = ConvoxExecTool(persistent=True)
+python_tool = ConvoxPythonTool(persistent=True)
+file_tool = ConvoxFileTool(persistent=True)
+
+coder = Agent(
+    role="Sandbox Engineer",
+    goal="Write and run code in an isolated environment",
+    backstory="An engineer who uses Convox sandboxes to safely execute code and manage files.",
+    tools=[exec_tool, python_tool, file_tool],
+    verbose=True,
+)
+
+task = Task(
+    description="Write a Python script that prints the first 10 Fibonacci numbers, save it to /home/convox/fib.py, and run it.",
+    expected_output="The first 10 Fibonacci numbers printed to stdout.",
+    agent=coder,
+)
+
+crew = Crew(agents=[coder], tasks=[task])
+result = crew.kickoff()
+```
+
+## المعاملات
+
+### مشتركة (`ConvoxBaseTool`)
+
+تقبل الأدوات الثلاث هذه المعاملات عند التهيئة:
+
+| المعامل | النوع | الافتراضي | الوصف |
+|-----------|------|---------|-------------|
+| `deploy_key` | `str \| None` | `$CONVOX_DEPLOY_KEY` | deploy key من Convox بصلاحية Sandbox access. يُستخدم متغير البيئة `CONVOX_DEPLOY_KEY` بديلًا. |
+| `api_url` | `str \| None` | `$CONVOX_API_URL` | تجاوز عنوان Convox Console. |
+| `target` | `str \| None` | `$CONVOX_TARGET` | الـ Convox rack الذي تعمل عليه البيئات المعزولة. |
+| `persistent` | `bool` | `False` | إعادة استخدام بيئة معزولة واحدة في كل الاستدعاءات وحذفها عند انتهاء العملية. |
+| `sandbox_id` | `str \| None` | `None` | الارتباط ببيئة معزولة موجودة بالمعرّف أو الاسم. |
+| `create_params` | `dict \| None` | `None` | وسائط إضافية تُمرَّر إلى `CreateSandboxFromSnapshotParams` (مثل `language` و`env_vars` و`labels`). |
+| `sandbox_timeout` | `float` | `60.0` | المهلة بالثواني لعمليات إنشاء البيئة المعزولة وحذفها. |
+
+### `ConvoxExecTool`
+
+| المعامل | النوع | مطلوب | الوصف |
+|-----------|------|----------|-------------|
+| `command` | `str` | ✓ | أمر الصدفة المراد تنفيذه. |
+| `cwd` | `str \| None` | | مجلد العمل داخل البيئة المعزولة. |
+| `env` | `dict[str, str] \| None` | | متغيرات بيئة إضافية لهذا الأمر. |
+| `timeout` | `int \| None` | | أقصى عدد من الثواني لانتظار الأمر. القيمة الافتراضية 10، و`0` تعني بلا حد. |
+
+### `ConvoxPythonTool`
+
+| المعامل | النوع | مطلوب | الوصف |
+|-----------|------|----------|-------------|
+| `code` | `str` | ✓ | شيفرة Python المراد تنفيذها. |
+| `argv` | `list[str] \| None` | | قائمة الوسائط المُمرَّرة عبر `CodeRunParams`. |
+| `env` | `dict[str, str] \| None` | | متغيرات البيئة المُمرَّرة عبر `CodeRunParams`. |
+| `timeout` | `int \| None` | | أقصى عدد من الثواني لانتظار التنفيذ. القيمة الافتراضية 10، و`0` تعني بلا حد. |
+
+### `ConvoxFileTool`
+
+| المعامل | النوع | مطلوب | الوصف |
+|-----------|------|----------|-------------|
+| `action` | `str` | ✓ | واحد من: `read` و`write` و`append` و`list` و`delete` و`mkdir` و`info` و`exists` و`move` و`find` و`search` و`chmod` و`replace`. |
+| `path` | `str \| None` | ✓ لكل الإجراءات عدا `replace` | المسار المطلق داخل البيئة المعزولة. |
+| `content` | `str \| None` | ✓ لـ `append` | المحتوى المراد كتابته أو إلحاقه. |
+| `binary` | `bool` | | إذا كانت `True`، يُعامَل `content` كـ base64 عند الكتابة، وتُعاد القراءة بترميز base64. |
+| `recursive` | `bool` | | لـ `delete`: حذف المجلدات بشكل متكرر. |
+| `mode` | `str \| None` | | لـ `mkdir`: صلاحيات المجلد الجديد بالنظام الثماني (الافتراضي `"0755"`). لـ `chmod`: الصلاحيات الثمانية المطبّقة على الهدف. |
+| `destination` | `str \| None` | ✓ لـ `move` | مسار الوجهة لـ `move`. |
+| `pattern` | `str \| None` | ✓ لـ `find` و`search` و`replace` | لـ `find`: نص يُبحث عنه في محتوى الملفات. لـ `search`: نمط glob يُطابَق مع أسماء الملفات (مثل `*.py`). لـ `replace`: النص المراد استبداله داخل الملفات. |
+| `replacement` | `str \| None` | ✓ لـ `replace` | النص البديل لـ `pattern`. |
+| `paths` | `list[str] \| None` | ✓ لـ `replace` | قائمة مسارات الملفات التي يُستبدل فيها النص. |
+| `owner` | `str \| None` | | لـ `chmod`: المالك الجديد للملف. |
+| `group` | `str \| None` | | لـ `chmod`: المجموعة الجديدة للملف. |
+
+<Note>
+مع `chmod`، مرّر واحدًا على الأقل من `mode` أو `owner` أو `group` — أي حقل يُترك `None` يبقى دون تغيير على الهدف.
+</Note>
+
+<Tip>
+للملفات الأكبر من بضعة كيلوبايتات، أنشئ الملف أولًا بـ `action="write"` ومحتوى فارغ، ثم أرسل المحتوى عبر عدة استدعاءات `action="append"` بحجم 4 KB تقريبًا لكل منها، لتبقى ضمن حدود حجم استدعاءات الأدوات.
+</Tip>
+
+<Note>
+تحتفظ بيئة Convox المعزولة المتوقفة بمجلد المنزل وتستعيده عند التشغيل؛ أما الحزم المثبّتة في أماكن أخرى فلا تبقى بعد الإيقاف. تتوقف البيئات المعزولة بعد 15 دقيقة من عدم النشاط ما لم يُغيَّر `auto_stop_interval` في `create_params`.
+</Note>

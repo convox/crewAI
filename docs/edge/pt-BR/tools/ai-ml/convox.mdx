@@ -1,0 +1,234 @@
+---
+title: Ferramentas de Sandbox Convox
+description: Execute comandos de shell, rode Python e gerencie arquivos em sandboxes isoladas da [Convox](https://convox.com/) nos seus próprios racks Convox.
+icon: box
+mode: "wide"
+---
+
+# Ferramentas de Sandbox Convox
+
+## Descrição
+
+As ferramentas de sandbox da Convox dão aos agentes do CrewAI acesso a ambientes de computação isolados fornecidos pela [Convox](https://convox.com/). As sandboxes rodam em racks Convox na sua própria conta de nuvem: contêineres padrão por padrão, ou gVisor quando o rack define uma runtime class. Há três ferramentas disponíveis, para que você dê ao agente exatamente as capacidades de que ele precisa:
+
+- **`ConvoxExecTool`** — executa qualquer comando de shell dentro de uma sandbox.
+- **`ConvoxPythonTool`** — executa um bloco de código-fonte Python dentro de uma sandbox.
+- **`ConvoxFileTool`** — lê, grava, anexa, lista, exclui e inspeciona arquivos dentro de uma sandbox; também oferece `move`, `find` (busca no conteúdo), `search` (glob por nome de arquivo), `chmod` (permissões), `replace` (localizar e substituir em lote) e `exists`.
+
+As três ferramentas compartilham os mesmos controles de ciclo de vida da sandbox, então você pode combiná-las mantendo o estado em uma única sandbox persistente.
+
+## Instalação
+
+```shell
+uv add "crewai-tools[convox]"
+# or
+pip install "crewai-tools[convox]"
+```
+
+Crie uma deploy key com **Sandbox access** no Convox Console (Organization → Deploy Keys) e defina-a:
+
+```shell
+export CONVOX_DEPLOY_KEY="your-deploy-key"
+```
+
+`CONVOX_API_URL` e `CONVOX_TARGET` (o rack Convox onde as sandboxes rodam) também são respeitadas, se definidas.
+
+## Ciclo de vida da sandbox
+
+As três ferramentas herdam os controles de ciclo de vida de `ConvoxBaseTool`:
+
+| Modo | Como ativar | Sandbox criada | Sandbox excluída |
+|------|--------------|-----------------|-----------------|
+| **Efêmero** (padrão) | `persistent=False` (padrão) | A cada chamada de `_run` | Ao final dessa mesma chamada |
+| **Persistente** | `persistent=True` | Sob demanda, no primeiro uso | Ao encerrar o processo (via `atexit`) ou manualmente com `tool.close()` |
+| **Anexar** | `sandbox_id="<id>"` | Nunca — anexa a uma sandbox existente | Nunca — a ferramenta não exclui uma sandbox que não criou |
+
+O modo efêmero é o padrão seguro: nada fica para trás se o agente esquecer de limpar. Use o modo persistente quando quiser que o estado do sistema de arquivos ou os pacotes instalados se mantenham entre várias chamadas — o caso típico ao combinar `ConvoxFileTool` com `ConvoxExecTool`.
+
+## Exemplos
+
+### Execução única de Python (efêmera)
+
+```python Code
+from crewai_tools import ConvoxPythonTool
+
+tool = ConvoxPythonTool()
+result = tool.run(code="print(sum(range(10)))")
+print(result)
+# {"exit_code": 0, "result": "45\n", "timed_out": False, "truncated": False, "artifacts": {"stdout": "45\n", "charts": []}}
+```
+
+### Sessão de shell em várias etapas (persistente)
+
+```python Code
+from crewai_tools import ConvoxExecTool, ConvoxFileTool
+
+# Create the persistent sandbox via the first tool, then attach the second
+# tool to it so both share state (installed packages, files, env vars).
+exec_tool = ConvoxExecTool(persistent=True)
+exec_tool.run(command="pip install httpx -q", timeout=120)
+file_tool = ConvoxFileTool(sandbox_id=exec_tool.active_sandbox_id)
+
+file_tool.run(
+    action="write",
+    path="/home/convox/workspace/script.py",
+    content="import httpx; print(f'httpx loaded, version {httpx.__version__}')",
+)
+exec_tool.run(command="python /home/convox/workspace/script.py")
+```
+
+<Note>
+Por padrão, cada ferramenta com `persistent=True` cria a **sua própria** sandbox no primeiro uso. O padrão acima compartilha uma única sandbox entre várias ferramentas: leia o `active_sandbox_id` da primeira ferramenta depois de uma chamada a `.run()` e passe-o às outras com `sandbox_id=...`. Com `persistent=False` (o padrão), cada chamada a `.run()` recebe uma sandbox nova, excluída ao final dessa chamada.
+</Note>
+
+### Anexar a uma sandbox existente
+
+```python Code
+from crewai_tools import ConvoxExecTool
+
+tool = ConvoxExecTool(sandbox_id="my-long-lived-sandbox")
+result = tool.run(command="ls /home/convox/workspace")
+```
+
+### Parâmetros personalizados da sandbox
+
+Passe os kwargs de `CreateSandboxFromSnapshotParams` da Convox por meio de `create_params`:
+
+```python Code
+from crewai_tools import ConvoxExecTool
+
+tool = ConvoxExecTool(
+    persistent=True,
+    create_params={
+        "language": "python",
+        "env_vars": {"MY_FLAG": "1"},
+        "labels": {"owner": "crewai-agent"},
+    },
+)
+```
+
+### Buscar, mover e modificar arquivos
+
+```python Code
+from crewai_tools import ConvoxFileTool
+
+file_tool = ConvoxFileTool(persistent=True)
+
+# Find every TODO in the source tree (grep file contents recursively)
+file_tool.run(action="find", path="/home/convox/workspace/src", pattern="TODO:")
+
+# Find all Python files (glob match on filenames)
+file_tool.run(action="search", path="/home/convox/workspace", pattern="*.py")
+
+# Make a script executable
+file_tool.run(action="chmod", path="/home/convox/workspace/run.sh", mode="755")
+
+# Rename or move a file
+file_tool.run(
+    action="move",
+    path="/home/convox/workspace/draft.md",
+    destination="/home/convox/workspace/final.md",
+)
+
+# Bulk find-and-replace across multiple files
+file_tool.run(
+    action="replace",
+    paths=["/home/convox/workspace/src/a.py", "/home/convox/workspace/src/b.py"],
+    pattern="old_function",
+    replacement="new_function",
+)
+
+# Quick existence check before a destructive op
+file_tool.run(action="exists", path="/home/convox/workspace/cache.db")
+```
+
+### Integração com agentes
+
+```python Code
+from crewai import Agent, Task, Crew
+from crewai_tools import ConvoxExecTool, ConvoxPythonTool, ConvoxFileTool
+
+exec_tool = ConvoxExecTool(persistent=True)
+python_tool = ConvoxPythonTool(persistent=True)
+file_tool = ConvoxFileTool(persistent=True)
+
+coder = Agent(
+    role="Sandbox Engineer",
+    goal="Write and run code in an isolated environment",
+    backstory="An engineer who uses Convox sandboxes to safely execute code and manage files.",
+    tools=[exec_tool, python_tool, file_tool],
+    verbose=True,
+)
+
+task = Task(
+    description="Write a Python script that prints the first 10 Fibonacci numbers, save it to /home/convox/fib.py, and run it.",
+    expected_output="The first 10 Fibonacci numbers printed to stdout.",
+    agent=coder,
+)
+
+crew = Crew(agents=[coder], tasks=[task])
+result = crew.kickoff()
+```
+
+## Parâmetros
+
+### Compartilhados (`ConvoxBaseTool`)
+
+As três ferramentas aceitam estes parâmetros na inicialização:
+
+| Parâmetro | Tipo | Padrão | Descrição |
+|-----------|------|---------|-------------|
+| `deploy_key` | `str \| None` | `$CONVOX_DEPLOY_KEY` | Deploy key da Convox com Sandbox access. Usa a variável de ambiente `CONVOX_DEPLOY_KEY` como alternativa. |
+| `api_url` | `str \| None` | `$CONVOX_API_URL` | Substitui a URL do Convox Console. |
+| `target` | `str \| None` | `$CONVOX_TARGET` | Rack Convox onde as sandboxes rodam. |
+| `persistent` | `bool` | `False` | Reutiliza uma única sandbox em todas as chamadas e a exclui ao encerrar o processo. |
+| `sandbox_id` | `str \| None` | `None` | Anexa a uma sandbox existente pelo id ou nome. |
+| `create_params` | `dict \| None` | `None` | Kwargs extras repassados a `CreateSandboxFromSnapshotParams` (por exemplo `language`, `env_vars`, `labels`). |
+| `sandbox_timeout` | `float` | `60.0` | Tempo limite, em segundos, para criar e excluir a sandbox. |
+
+### `ConvoxExecTool`
+
+| Parâmetro | Tipo | Obrigatório | Descrição |
+|-----------|------|----------|-------------|
+| `command` | `str` | ✓ | Comando de shell a executar. |
+| `cwd` | `str \| None` | | Diretório de trabalho dentro da sandbox. |
+| `env` | `dict[str, str] \| None` | | Variáveis de ambiente extras para este comando. |
+| `timeout` | `int \| None` | | Máximo de segundos para aguardar o comando. O padrão é 10; `0` significa sem limite. |
+
+### `ConvoxPythonTool`
+
+| Parâmetro | Tipo | Obrigatório | Descrição |
+|-----------|------|----------|-------------|
+| `code` | `str` | ✓ | Código-fonte Python a executar. |
+| `argv` | `list[str] \| None` | | Vetor de argumentos repassado via `CodeRunParams`. |
+| `env` | `dict[str, str] \| None` | | Variáveis de ambiente repassadas via `CodeRunParams`. |
+| `timeout` | `int \| None` | | Máximo de segundos para aguardar a execução. O padrão é 10; `0` significa sem limite. |
+
+### `ConvoxFileTool`
+
+| Parâmetro | Tipo | Obrigatório | Descrição |
+|-----------|------|----------|-------------|
+| `action` | `str` | ✓ | Uma de: `read`, `write`, `append`, `list`, `delete`, `mkdir`, `info`, `exists`, `move`, `find`, `search`, `chmod`, `replace`. |
+| `path` | `str \| None` | ✓ para todas as ações, exceto `replace` | Caminho absoluto dentro da sandbox. |
+| `content` | `str \| None` | ✓ para `append` | Conteúdo a gravar ou anexar. |
+| `binary` | `bool` | | Se `True`, `content` é base64 na gravação; a leitura retorna base64. |
+| `recursive` | `bool` | | Para `delete`: remove diretórios recursivamente. |
+| `mode` | `str \| None` | | Para `mkdir`: permissões octais do novo diretório (padrão `"0755"`). Para `chmod`: permissões octais a aplicar ao alvo. |
+| `destination` | `str \| None` | ✓ para `move` | Caminho de destino para `move`. |
+| `pattern` | `str \| None` | ✓ para `find`, `search`, `replace` | Para `find`: substring buscada no CONTEÚDO dos arquivos. Para `search`: glob aplicado aos NOMES dos arquivos (por exemplo `*.py`). Para `replace`: texto a substituir dentro dos arquivos. |
+| `replacement` | `str \| None` | ✓ para `replace` | Texto que substitui `pattern`. |
+| `paths` | `list[str] \| None` | ✓ para `replace` | Lista de caminhos de arquivos onde o texto será substituído. |
+| `owner` | `str \| None` | | Para `chmod`: novo dono do arquivo. |
+| `group` | `str \| None` | | Para `chmod`: novo grupo do arquivo. |
+
+<Note>
+Para `chmod`, passe ao menos um entre `mode`, `owner` ou `group` — qualquer campo deixado como `None` permanece inalterado no alvo.
+</Note>
+
+<Tip>
+Para arquivos maiores que alguns KB, crie primeiro o arquivo com `action="write"` e conteúdo vazio e depois envie o corpo em várias chamadas `action="append"` de cerca de 4 KB cada, para ficar dentro dos limites de tamanho das chamadas de ferramenta.
+</Tip>
+
+<Note>
+Uma sandbox Convox parada mantém o diretório home e o restaura ao iniciar; pacotes instalados em outros lugares não sobrevivem a uma parada. As sandboxes param após 15 minutos sem atividade, a menos que `auto_stop_interval` seja alterado em `create_params`.
+</Note>

@@ -42,6 +42,11 @@ from crewai_tools.tools.contextualai_query_tool.contextual_query_tool import (
 from crewai_tools.tools.contextualai_rerank_tool.contextual_rerank_tool import (
     ContextualAIRerankTool,
 )
+from crewai_tools.tools.convox_sandbox_tool import (
+    ConvoxExecTool,
+    ConvoxFileTool,
+    ConvoxPythonTool,
+)
 from crewai_tools.tools.couchbase_tool.couchbase_tool import (
     CouchbaseFTSVectorSearchTool,
 )
@@ -249,6 +254,9 @@ __all__ = [
     "ContextualAIParseTool",
     "ContextualAIQueryTool",
     "ContextualAIRerankTool",
+    "ConvoxExecTool",
+    "ConvoxFileTool",
+    "ConvoxPythonTool",
     "CouchbaseFTSVectorSearchTool",
     "CrewaiPlatformTools",
     "DB2ToolSchema",
